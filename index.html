@@ -1,0 +1,443 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow,noarchive,nosnippet">
+<meta name="theme-color" content="#0f172a">
+<title>Protected Page</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #0f172a;
+    color: #f8fafc;
+  }
+  .panel {
+    width: 100%;
+    max-width: 360px;
+    padding: 24px;
+    border-radius: 14px;
+    background: #1e293b;
+    border: 1px solid #334155;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+  }
+  h1 {
+    margin: 0 0 8px;
+    font-size: 19px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+  }
+  p {
+    margin: 0 0 16px;
+    font-size: 14px;
+    line-height: 1.45;
+    color: #cbd5e1;
+  }
+  form {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  input[type="password"] {
+    width: 100%;
+    padding: 11px 12px;
+    font-size: 16px;
+    border-radius: 8px;
+    border: 1px solid #475569;
+    background: #0f172a;
+    color: #f8fafc;
+    outline: none;
+  }
+  input[type="password"]:focus {
+    border-color: #60a5fa;
+  }
+  button {
+    width: 100%;
+    padding: 11px 14px;
+    font-size: 15px;
+    font-weight: 600;
+    border: 0;
+    border-radius: 8px;
+    background: #2563eb;
+    color: #ffffff;
+    cursor: pointer;
+  }
+  button:disabled {
+    opacity: 0.65;
+    cursor: wait;
+  }
+  .status {
+    min-height: 18px;
+    margin-top: 10px;
+    font-size: 13px;
+    color: #93c5fd;
+  }
+  .status.err {
+    color: #fca5a5;
+  }
+</style>
+</head>
+<body>
+<main class="panel">
+  <h1>Protected Page</h1>
+  <p id="gate-desc">Enter your passphrase or open your private access link to continue.</p>
+  <form id="unlock-form" autocomplete="off">
+    <input id="pass-input" type="password" name="passphrase" placeholder="Passphrase" aria-label="Passphrase" autocomplete="current-password" required>
+    <button id="unlock-btn" type="submit">Unlock</button>
+  </form>
+  <div id="gate-status" class="status" role="status" aria-live="polite"></div>
+</main>
+<script>
+(() => {
+  "use strict";
+  const VAULT_REPO_NAME = "vault-4f1fce2b";
+  const VAULT_META = {"v":1,"salt":"wbPfpcr8Kb+H4254eK0UUQ==","iter":600000,"wrapIv":"+yRhB/bAIzIcfW0K","wrappedKey":"hE7IoF0Yp1vl7ycTyDRPEoKtp0Nip1ub+azd4qTW9vs7P093UDo25v/EKRDVKStk","canaryIv":"ftrM+N+9WQph9ull","canaryCt":"fcB8dv+Cod64DXTe3lbaLaatW2ONU8KiWmbVbN7TQS4qXw=="};
+  const IDB_NAME = "vault_auth_v1";
+  const IDB_VERSION = 2;
+  const IDB_STORE = "keys";
+  const IDB_STATE_STORE = "state";
+  const IDB_KEY_ID = "master";
+  const CANARY_TEXT = "VAULT_CANARY_OK_V1";
+
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+  const statusEl = document.getElementById("gate-status");
+  const descEl = document.getElementById("gate-desc");
+  const formEl = document.getElementById("unlock-form");
+  const inputEl = document.getElementById("pass-input");
+  const btnEl = document.getElementById("unlock-btn");
+
+  function setStatus(msg, isErr) {
+    statusEl.textContent = msg || "";
+    statusEl.className = isErr ? "status err" : "status";
+  }
+
+  function getVaultRoot() {
+    const p = window.location.pathname || "/";
+    if (p === "/" + VAULT_REPO_NAME || p.startsWith("/" + VAULT_REPO_NAME + "/")) {
+      return "/" + VAULT_REPO_NAME + "/";
+    }
+    return "/";
+  }
+
+  function b64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function b64UrlToBytes(s) {
+    let norm = (s || "").replace(/-/g, "+").replace(/_/g, "/");
+    while (norm.length % 4 !== 0) norm += "=";
+    return b64ToBytes(norm);
+  }
+
+  function openDb() {
+    return new Promise((resolve, reject) => {
+      const req = indexedDB.open(IDB_NAME, IDB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(IDB_STORE)) {
+          db.createObjectStore(IDB_STORE);
+        }
+        if (!db.objectStoreNames.contains(IDB_STATE_STORE)) {
+          db.createObjectStore(IDB_STATE_STORE);
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async function saveKey(rawBytes) {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, "readwrite");
+      tx.objectStore(IDB_STORE).put(new Uint8Array(rawBytes), IDB_KEY_ID);
+      tx.oncomplete = () => { db.close(); resolve(); };
+      tx.onerror = () => { db.close(); reject(tx.error); };
+    });
+  }
+
+  async function readKey() {
+    const db = await openDb();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(IDB_STORE, "readonly");
+      const req = tx.objectStore(IDB_STORE).get(IDB_KEY_ID);
+      req.onsuccess = () => {
+        const val = req.result;
+        db.close();
+        if (!val) return resolve(null);
+        if (val instanceof Uint8Array) return resolve(val);
+        if (val instanceof ArrayBuffer) return resolve(new Uint8Array(val));
+        return resolve(null);
+      };
+      req.onerror = () => { db.close(); reject(req.error); };
+    });
+  }
+
+  async function clearAuthAndCaches() {
+    try {
+      const db = await openDb();
+      await new Promise((resolve, reject) => {
+        const stores = [IDB_STORE];
+        if (db.objectStoreNames.contains(IDB_STATE_STORE)) stores.push(IDB_STATE_STORE);
+        const tx = db.transaction(stores, "readwrite");
+        tx.objectStore(IDB_STORE).clear();
+        if (db.objectStoreNames.contains(IDB_STATE_STORE)) {
+          tx.objectStore(IDB_STATE_STORE).clear();
+        }
+        tx.oncomplete = () => { db.close(); resolve(); };
+        tx.onerror = () => { db.close(); reject(tx.error); };
+      });
+    } catch (_) {}
+    if ("caches" in window) {
+      try {
+        const names = await caches.keys();
+        await Promise.all(names.filter((n) => n.startsWith("vault-enc-")).map((n) => caches.delete(n)));
+      } catch (_) {}
+    }
+  }
+
+  async function verifyMasterKey(rawBytes) {
+    if (!rawBytes || rawBytes.byteLength !== 32) return false;
+    try {
+      const key = await crypto.subtle.importKey("raw", rawBytes, "AES-GCM", false, ["decrypt"]);
+      const pt = await crypto.subtle.decrypt(
+        { name: "AES-GCM", iv: b64ToBytes(VAULT_META.canaryIv), additionalData: enc.encode("vault-canary-v1") },
+        key,
+        b64ToBytes(VAULT_META.canaryCt)
+      );
+      return dec.decode(pt) === CANARY_TEXT;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function unwrapWithPassphrase(passText) {
+    const baseKey = await crypto.subtle.importKey("raw", enc.encode(passText), "PBKDF2", false, ["deriveKey"]);
+    const wrapKey = await crypto.subtle.deriveKey(
+      { name: "PBKDF2", salt: b64ToBytes(VAULT_META.salt), iterations: VAULT_META.iter, hash: "SHA-256" },
+      baseKey,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["decrypt"]
+    );
+    const rawMaster = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: b64ToBytes(VAULT_META.wrapIv), additionalData: enc.encode("vault-wrap-v1") },
+      wrapKey,
+      b64ToBytes(VAULT_META.wrappedKey)
+    );
+    return new Uint8Array(rawMaster);
+  }
+
+  function extractAndStripHashKey() {
+    const raw = window.location.hash || "";
+    if (!raw || raw === "#") return null;
+    const parts = raw.slice(1).split("&");
+    let found = null;
+    const keep = [];
+    for (const part of parts) {
+      if (part.startsWith("k=")) {
+        found = decodeURIComponent(part.slice(2));
+      } else if (part.length > 0) {
+        keep.push(part);
+      }
+    }
+    if (found) {
+      const nextHash = keep.length ? "#" + keep.join("&") : "";
+      window.history.replaceState(null, "", window.location.pathname + window.location.search + nextHash);
+    }
+    return found;
+  }
+
+  function cleanSearch(params) {
+    const copy = new URLSearchParams(params);
+    copy.delete("lock");
+    copy.delete("locked");
+    copy.delete("__gate");
+    const s = copy.toString();
+    return s ? "?" + s : "";
+  }
+
+  async function waitWorkerActive(reg) {
+    if (reg.active && reg.active.state === "activated") return reg.active;
+    const target = reg.installing || reg.waiting || reg.active;
+    if (target) {
+      await new Promise((resolve) => {
+        if (target.state === "activated") return resolve();
+        const onState = () => {
+          if (target.state === "activated" || target.state === "redundant") {
+            target.removeEventListener("statechange", onState);
+            resolve();
+          }
+        };
+        target.addEventListener("statechange", onState);
+      });
+    }
+    const readyReg = await navigator.serviceWorker.ready;
+    return readyReg.active;
+  }
+
+  function pingWorker(worker) {
+    return new Promise((resolve) => {
+      const ch = new MessageChannel();
+      const timer = setTimeout(() => resolve({ ok: false, hasKey: false }), 4000);
+      ch.port1.onmessage = (ev) => {
+        clearTimeout(timer);
+        resolve(ev.data || { ok: false, hasKey: false });
+      };
+      try {
+        worker.postMessage({ type: "VAULT_PING" }, [ch.port2]);
+      } catch (_) {
+        clearTimeout(timer);
+        resolve({ ok: false, hasKey: false });
+      }
+    });
+  }
+
+  async function waitForController(maxMs) {
+    if (navigator.serviceWorker.controller) return;
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, maxMs);
+      const onCtrl = () => {
+        clearTimeout(timer);
+        navigator.serviceWorker.removeEventListener("controllerchange", onCtrl);
+        resolve();
+      };
+      navigator.serviceWorker.addEventListener("controllerchange", onCtrl);
+    });
+  }
+
+  async function activateAndEnter(vaultRoot, relTarget, cleanQs) {
+    if (!("serviceWorker" in navigator)) {
+      throw new Error("Service Worker is required to open this protected page.");
+    }
+    setStatus("Activating session...", false);
+    const reg = await navigator.serviceWorker.register(vaultRoot + "sw.js", { scope: vaultRoot, updateViaCache: "none" });
+    reg.update().catch(() => {});
+    const worker = await waitWorkerActive(reg);
+    if (!worker) {
+      throw new Error("Background worker failed to activate.");
+    }
+    const pong = await pingWorker(worker);
+    if (!pong.ok || !pong.hasKey) {
+      throw new Error("Session key could not be verified in worker storage.");
+    }
+    await waitForController(1500);
+    const destPath = vaultRoot + relTarget;
+    const destUrl = destPath + cleanQs + (window.location.hash || "");
+    if (window.location.pathname === destPath && window.location.search === cleanQs) {
+      window.location.reload();
+    } else {
+      window.location.replace(destUrl);
+    }
+  }
+
+  async function init() {
+    if (window.location.pathname === "/" + VAULT_REPO_NAME) {
+      window.location.replace("/" + VAULT_REPO_NAME + "/" + window.location.search + window.location.hash);
+      return;
+    }
+    const vaultRoot = getVaultRoot();
+    const params = new URLSearchParams(window.location.search);
+    const cleanQs = cleanSearch(params);
+    let relTarget = window.location.pathname.slice(vaultRoot.length);
+    if (!relTarget || relTarget === "index.html" || relTarget === "404.html") {
+      relTarget = "practice-suite.html";
+    }
+
+    let unlockBusy = false;
+    formEl.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      if (unlockBusy) return;
+      const pass = inputEl.value || "";
+      if (!pass) return;
+      unlockBusy = true;
+      btnEl.disabled = true;
+      setStatus("Checking passphrase...", false);
+      try {
+        const raw = await unwrapWithPassphrase(pass);
+        const ok = await verifyMasterKey(raw);
+        if (!ok) {
+          unlockBusy = false;
+          btnEl.disabled = false;
+          setStatus("Incorrect password.", true);
+          return;
+        }
+        inputEl.value = "";
+        await saveKey(raw);
+        await activateAndEnter(vaultRoot, relTarget, cleanQs);
+      } catch (_) {
+        unlockBusy = false;
+        btnEl.disabled = false;
+        setStatus("Incorrect password.", true);
+      }
+    });
+
+    if (params.get("lock") === "1") {
+      await clearAuthAndCaches();
+      window.history.replaceState(null, "", window.location.pathname + cleanQs + (window.location.hash || ""));
+      descEl.textContent = "Browser locked. Enter your passphrase or open your private access link.";
+      setStatus("Local key cleared.", false);
+      return;
+    }
+    if (params.get("locked") === "1") {
+      window.history.replaceState(null, "", window.location.pathname + cleanQs + (window.location.hash || ""));
+      descEl.textContent = "Browser locked. Enter your passphrase or open your private access link.";
+      setStatus("Local key cleared.", false);
+      return;
+    }
+
+    const hashKey = extractAndStripHashKey();
+    if (hashKey) {
+      unlockBusy = true;
+      btnEl.disabled = true;
+      setStatus("Verifying link...", false);
+      try {
+        const raw = b64UrlToBytes(hashKey);
+        const ok = await verifyMasterKey(raw);
+        if (!ok) {
+          unlockBusy = false;
+          btnEl.disabled = false;
+          setStatus("Invalid access link.", true);
+          return;
+        }
+        await saveKey(raw);
+        await activateAndEnter(vaultRoot, relTarget, cleanQs);
+        return;
+      } catch (err) {
+        unlockBusy = false;
+        btnEl.disabled = false;
+        setStatus("Could not unlock from link: " + (err && err.message ? err.message : String(err)), true);
+        return;
+      }
+    }
+
+    if (params.get("__gate") !== "1") {
+      try {
+        const saved = await readKey();
+        if (saved && await verifyMasterKey(saved)) {
+          unlockBusy = true;
+          btnEl.disabled = true;
+          await activateAndEnter(vaultRoot, relTarget, cleanQs);
+          return;
+        }
+      } catch (_) {}
+    }
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>
